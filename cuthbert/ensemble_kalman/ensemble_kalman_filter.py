@@ -78,6 +78,8 @@ def build_filter(
     construct_chol_innovation_covariance: ConstructCholInnovationCovariance
     | None = None,
     ensemble_subspace: bool = False,
+    member_specific_perturbations: bool = False,
+    observation_noise_type: enkf_lib.ObservationNoiseType = "cholesky",
 ) -> Filter:
     """Builds an Ensemble Kalman Filter object.
 
@@ -85,7 +87,15 @@ def build_filter(
         init_sample: Function of a JAX random key only, generates a single sample from
             the initial distribution.
         get_dynamics: Function to get dynamics function (x_t, key) -> x_{t+1} ~ p(x_{t+1} | x_t) from model inputs.
-        get_observations: Function to get observation function, chol_R, and y from model inputs.
+        get_observations: Return (h, noise, y) from the current model inputs.
+            Noise can be an array or a function of one forecast state.
+            The gain and likelihood use the mean conditional observation covariance.
+        observation_noise_type: Interpret the noise array or callback result as
+            a generalized Cholesky factor ("cholesky", default) or the
+            covariance itself ("covariance").
+        member_specific_perturbations: With stochastic updates and callable noise,
+            draw noise from each member's conditional covariance. The default
+            shares the mean covariance across draws for efficiency.
         n_particles: Number of particles.
         inflation: Multiplicative inflation factor for ensemble deviations, applied in the predict step.
         perturbed_obs: If True, use perturbed observations (stochastic EnKF).
@@ -119,6 +129,8 @@ def build_filter(
         ValueError: If ``n_particles`` is less than 2, or if ``ensemble_subspace`` is
             combined with either localization argument.
     """
+    if observation_noise_type not in ("cholesky", "covariance"):
+        raise ValueError("observation_noise_type must be 'cholesky' or 'covariance'.")
     if n_particles < 2:
         raise ValueError("n_particles must be at least 2 for EnKF.")
 
@@ -156,6 +168,8 @@ def build_filter(
             modify_cross_covariance=modify_cross_covariance,
             construct_chol_innovation_covariance=(construct_chol_innovation_covariance),
             ensemble_subspace=ensemble_subspace,
+            member_specific_perturbations=member_specific_perturbations,
+            observation_noise_type=observation_noise_type,
         ),
         associative=False,
     )
@@ -255,6 +269,8 @@ def filter_combine(
     construct_chol_innovation_covariance: ConstructCholInnovationCovariance
     | None = None,
     ensemble_subspace: bool = False,
+    member_specific_perturbations: bool = False,
+    observation_noise_type: enkf_lib.ObservationNoiseType = "cholesky",
 ) -> EnKFState:
     """Combine previous EnKF state with prepared state for current step.
 
@@ -264,7 +280,15 @@ def filter_combine(
         state_1: EnKF state from the previous time step.
         state_2: EnKF state prepared for the current step.
         get_dynamics: Function to get dynamics function and chol_Q from model inputs.
-        get_observations: Function to get observation function, chol_R, and y from model inputs.
+        get_observations: Return (h, noise, y) from the current model inputs.
+            Noise can be an array or a function of one forecast state.
+            The gain and likelihood use the mean conditional observation covariance.
+        observation_noise_type: Interpret the noise array or callback result as
+            a generalized Cholesky factor ("cholesky", default) or the
+            covariance itself ("covariance").
+        member_specific_perturbations: With stochastic updates and callable noise,
+            draw noise from each member's conditional covariance. The default
+            shares the mean covariance across draws for efficiency.
         inflation: Multiplicative inflation factor.
         perturbed_obs: If True, use perturbed observations.
         store_predicted_ensemble: Whether to store the incoming forecast ensemble.
@@ -292,7 +316,7 @@ def filter_combine(
     )
 
     # Update
-    observation_fn, chol_R, y = get_observations(state_2.model_inputs)
+    observation_fn, noise, y = get_observations(state_2.model_inputs)
     # The ensemble-subspace path rejects any non-default modifier by identity, so pass
     # the library default straight through rather than a partial that merely wraps it.
     # `build_filter` has already checked that no real modifier was supplied.
@@ -314,12 +338,14 @@ def filter_combine(
         key_update,
         predicted,
         observation_fn,
-        chol_R,
+        noise,
         y,
         perturbed_obs,
         cross_covariance_modifier=cross_covariance_modifier,
         construct_chol_innovation_covariance=construct_chol_S,
         ensemble_subspace=ensemble_subspace,
+        member_specific_perturbations=member_specific_perturbations,
+        observation_noise_type=observation_noise_type,
     )
 
     return EnKFState(

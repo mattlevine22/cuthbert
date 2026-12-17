@@ -4,7 +4,8 @@ See Algorithm 10.2, [Sanz-Alonso et al., Inverse Problems and Data Assimilation]
 Based in part on the [CD-Dynamax implementation](https://github.com/hd-UQ/cd_dynamax/blob/public/cd_dynamax/src/continuous_discrete_nonlinear_gaussian_ssm/inference_enkf.py).
 """
 
-from typing import Callable
+from collections.abc import Callable
+from typing import Literal, cast
 
 import jax
 import jax.numpy as jnp
@@ -19,6 +20,8 @@ ObservationFn = Callable[[Array], Array]
 DynamicsFn = Callable[[Array, KeyArray], Array]
 CrossCovarianceModifier = Callable[[Array], Array]
 ConstructCholInnovationCovariance = Callable[[Array, Array], Array]
+ObservationNoiseFn = Callable[[Array], Array]
+ObservationNoiseType = Literal["cholesky", "covariance"]
 
 
 def no_covariance_modifier(covariance: Array) -> Array:
@@ -195,17 +198,80 @@ def predict(
     return propagated
 
 
+def _factor_covariance(covariance: Array) -> Array:
+    """Take square roots of variances or factor a dense covariance."""
+    if covariance.ndim == 2:
+        return jnp.linalg.cholesky(covariance)
+    return jnp.sqrt(covariance)
+
+
+def _evaluate_noise_callback(
+    noise_fn: ObservationNoiseFn,
+    observation_noise_type: ObservationNoiseType,
+    predicted_ensemble: Array,
+    standard_normals: Array | None,
+) -> tuple[Array, Array | None]:
+    """Factor the mean covariance and optionally generate conditional perturbations.
+
+    Each column of standard_normals is an independent standard normal vector
+    for one forecast state. Pass None for shared noise or deterministic updates.
+    """
+    is_covariance = observation_noise_type == "covariance"
+
+    def evaluate_member(state, standard_normal):
+        value = jnp.asarray(noise_fn(state))
+        if value.ndim > 2:
+            raise ValueError(
+                "The noise callback must return a scalar, vector or matrix."
+            )
+        if is_covariance:
+            covariance = value
+        else:
+            covariance = value @ value.T if value.ndim == 2 else value**2
+
+        perturbation = None
+        if standard_normal is not None:
+            factor = _factor_covariance(covariance) if is_covariance else value
+            perturbation = _apply_chol(factor, standard_normal)
+        return jax.lax.pmean(covariance, "members"), perturbation
+
+    # Keep observation components on axis 0 for collect_nans_chol.
+    mean_covariance, perturbations = jax.vmap(
+        evaluate_member, axis_name="members", in_axes=(0, 1), out_axes=(None, 1)
+    )(predicted_ensemble, standard_normals)
+    return _factor_covariance(mean_covariance), perturbations
+
+
+def _observations_for_update(
+    key: KeyArray,
+    y: Array,
+    chol_R: Array,
+    n_members: int,
+    perturbed_obs: bool,
+    perturbations: Array | None,
+) -> Array:
+    """Broadcast y or add independent perturbations using shared or per-member noise."""
+    if not perturbed_obs:
+        return jnp.broadcast_to(y, (n_members, y.size))
+    if perturbations is None:
+        standard_normals = random.normal(key, (y.size, n_members))
+        perturbations = _apply_chol(chol_R, standard_normals)
+    return y[None, :] + perturbations.T
+
+
 def update(
     key: KeyArray,
     predicted_ensemble: Array,
     observation_fn: ObservationFn,
-    chol_R: Array,
+    chol_R: Array | ObservationNoiseFn,
     y: Array,
     perturbed_obs: bool = True,
     cross_covariance_modifier: CrossCovarianceModifier = no_covariance_modifier,
     construct_chol_innovation_covariance: ConstructCholInnovationCovariance
     | None = None,
     ensemble_subspace: bool = False,
+    member_specific_perturbations: bool = False,
+    observation_noise_type: ObservationNoiseType = "cholesky",
 ) -> tuple[Array, ScalarArray]:
     """Update ensemble members with an observation using the EnKF update.
 
@@ -217,17 +283,17 @@ def update(
         key: JAX PRNG key.
         predicted_ensemble: Predicted ensemble, shape (N, x_dim).
         observation_fn: Observation function mapping state -> obs.
-        chol_R: Generalized Cholesky factor of the observation noise covariance,
-            shape (y_dim, y_dim). Square roots that are not generalized Cholesky
-            factors, such as a symmetric R ** 0.5, are not supported.
-            When ``ensemble_subspace`` is True this may instead be a scalar (a multiple
-            of the identity) or a 1D array of shape (y_dim,) (a diagonal factor).
-            Prefer those forms when the structure allows: a 2D factor must be applied
-            by triangular solve, at O(N * y_dim ** 2) instead of O(N * y_dim), and
-            stored densely in y_dim ** 2 entries. On either path, a 2D factor is also
-            refactored in O(y_dim ** 3) at any step where ``y`` has missing values,
-            whereas scalar and 1D factors handle missingness in O(y_dim). Steps with
-            nothing missing skip the refactor.
+        chol_R: Observation noise array or a callback evaluated at each
+            forecast state. Its representation follows ``observation_noise_type``.
+            The gain and likelihood use the mean of the conditional covariances.
+            Dense mean covariances must be positive definite.
+            The default shape is (y_dim, y_dim). For a callable or with
+            ``ensemble_subspace=True``, a scalar (isotropic) or vector of
+            length y_dim (diagonal) also works. The observation-space path
+            expands these into a matrix after averaging. The subspace path
+            keeps them compact, reducing the cost of whitening from
+            O(N * y_dim ** 2) to O(N * y_dim) and avoiding a cubic
+            refactorization for missing observations.
         y: Observation vector, shape (y_dim,). NaNs indicate missing dimensions.
         perturbed_obs: If True, use perturbed observations (stochastic EnKF).
             If False, use deterministic update.
@@ -247,14 +313,41 @@ def update(
             O(N * x_dim * y_dim), so it is preferable when ``N << y_dim``. It is
             incompatible with both localization arguments above, which it rejects.
             Defaults to False; the choice is never made automatically.
+        member_specific_perturbations: With perturbed observations and a noise
+            callback, draw each member's noise using its own covariance. By default,
+            use the shared factor of the mean covariance for efficiency.
+        observation_noise_type: Interpret the array or callback result as a
+            generalized Cholesky factor ("cholesky", default) or a covariance
+            ("covariance"). For scalar or diagonal inputs, these correspond
+            to standard deviations and variances, respectively.
 
     Returns:
         Tuple of (updated_ensemble, log_likelihood).
 
     Raises:
         ValueError: If ``ensemble_subspace`` is combined with either localization
-            argument, or if a non-2D ``chol_R`` is given without it.
+            argument, or if a non-2D constant ``chol_R`` is given without it.
     """
+    if observation_noise_type not in ("cholesky", "covariance"):
+        raise ValueError("observation_noise_type must be 'cholesky' or 'covariance'.")
+
+    perturbations = None
+    if callable(chol_R):
+        standard_normals = None
+        if perturbed_obs and member_specific_perturbations:
+            standard_normals = random.normal(key, (y.size, predicted_ensemble.shape[0]))
+        chol_R, perturbations = _evaluate_noise_callback(
+            cast(ObservationNoiseFn, chol_R),
+            observation_noise_type,
+            predicted_ensemble,
+            standard_normals,
+        )
+        if not ensemble_subspace and chol_R.ndim < 2:
+            # Expand structured noise only once, after averaging the variances.
+            chol_R = jnp.diag(jnp.broadcast_to(chol_R, y.shape))
+    elif observation_noise_type == "covariance":
+        chol_R = _factor_covariance(jnp.asarray(chol_R))
+
     if ensemble_subspace:
         if cross_covariance_modifier is not no_covariance_modifier:
             raise ValueError(
@@ -275,6 +368,7 @@ def update(
             chol_R,
             y,
             perturbed_obs,
+            perturbations,
         )
 
     if jnp.ndim(chol_R) != 2:
@@ -306,19 +400,17 @@ def update(
             normalized_original_y_dev, chol_R
         )
 
-    # Handle partially-missing observations by reordering and zeroing missing dims.
-    # Use y_pred.T because y_pred is (N, y_dim) and we want to reorder along axis 0.
+    # Mask the same components of y, the predictions and any sampled noise.
+    # collect_nans_chol expects the observation dimension on axis 0.
     # Refactoring chol_R is O(y_dim ** 3); skip it when nothing is missing, in which
     # case the reordering is the identity and the inputs are returned unchanged.
-    flag, chol_R, y, y_pred = jax.lax.cond(
+    flag, chol_R, y, y_pred, perturbations = jax.lax.cond(
         jnp.any(missing),
         lambda args: collect_nans_chol(missing, *args[1:]),
         lambda args: args,
-        (missing, chol_R, y, y_pred.T),
+        (missing, chol_R, y, y_pred.T, perturbations),
     )
     y_pred = y_pred.T
-    y_dim = y.shape[0]
-
     y_mean = jnp.mean(y_pred, axis=0)
     y_dev = y_pred - y_mean
     C_xy = C_xy[:, argsort]
@@ -337,10 +429,7 @@ def update(
         )
 
     # Innovation per member
-    if perturbed_obs:
-        y_n = y[None, :] + (chol_R @ random.normal(key, (y_dim, N))).T
-    else:
-        y_n = jnp.broadcast_to(y[None, :], (N, y_dim))
+    y_n = _observations_for_update(key, y, chol_R, N, perturbed_obs, perturbations)
 
     innovations = y_n - y_pred
 
@@ -367,6 +456,7 @@ def _update_ensemble_subspace(
     chol_R: Array,
     y: Array,
     perturbed_obs: bool,
+    perturbations: Array | None,
 ) -> tuple[Array, ScalarArray]:
     r"""EnKF update carried out in the N-dimensional ensemble subspace.
 
@@ -391,6 +481,7 @@ def _update_ensemble_subspace(
             as a scalar, a 1D array of shape (y_dim,), or a 2D array.
         y: Observation vector, shape (y_dim,). NaNs indicate missing dimensions.
         perturbed_obs: If True, use perturbed observations (stochastic EnKF).
+        perturbations: Optional noise draws, shape (y_dim, N), one column per member.
 
     Returns:
         Tuple of (updated_ensemble, log_likelihood).
@@ -401,21 +492,23 @@ def _update_ensemble_subspace(
     y_pred = jax.vmap(observation_fn, (0,))(predicted_ensemble)
     x_dev = predicted_ensemble - jnp.mean(predicted_ensemble, axis=0)
 
-    # Handle partially-missing observations by reordering and zeroing missing dims.
-    # Use y_pred.T because y_pred is (N, y_dim) and we want to reorder along axis 0.
+    # Mask the same components of y, the predictions and any sampled noise.
+    # collect_nans_chol expects the observation dimension on axis 0.
     missing = jnp.isnan(y)
     if jnp.ndim(chol_R) == 2:
         # Refactoring a dense factor is O(y_dim ** 3); skip it when nothing is missing.
         # Scalar and 1D factors are handled in O(y_dim), and a scalar is promoted to 1D,
         # so an identity branch would not match shapes there.
-        chol_R, y, y_pred = jax.lax.cond(
+        chol_R, y, y_pred, perturbations = jax.lax.cond(
             jnp.any(missing),
             lambda args: collect_nans_chol(missing, *args)[1:],
             lambda args: args,
-            (chol_R, y, y_pred.T),
+            (chol_R, y, y_pred.T, perturbations),
         )
     else:
-        _, chol_R, y, y_pred = collect_nans_chol(missing, chol_R, y, y_pred.T)
+        _, chol_R, y, y_pred, perturbations = collect_nans_chol(
+            missing, chol_R, y, y_pred.T, perturbations
+        )
     y_pred = y_pred.T
     y_dim = y.shape[0]
 
@@ -436,11 +529,7 @@ def _update_ensemble_subspace(
     )
 
     # Innovation per member
-    if perturbed_obs:
-        noise = random.normal(key, (y_dim, N))
-        y_n = y[None, :] + _apply_chol(chol_R, noise).T
-    else:
-        y_n = jnp.broadcast_to(y[None, :], (N, y_dim))
+    y_n = _observations_for_update(key, y, chol_R, N, perturbed_obs, perturbations)
 
     whitened_member_innovations = _whiten(chol_R, (y_n - y_pred).T)
 
