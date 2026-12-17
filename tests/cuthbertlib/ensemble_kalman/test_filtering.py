@@ -527,6 +527,75 @@ def test_update_ensemble_subspace_chol_R_forms(form, perturbed_obs):
     chex.assert_trees_all_close(actual, expected, rtol=1e-10, atol=1e-10)
 
 
+@pytest.mark.parametrize("ensemble_subspace", [False, True])
+def test_callable_noise_matches_fixed_update(ensemble_subspace):
+    """Compare with the existing update using an equivalent fixed QR factor."""
+    ensemble, observation_fn, lower, y = _random_update_problem(3, 4, 6)
+
+    def factor(x):
+        return lower * (1.0 + x[0] ** 2)
+
+    def covariance(x):
+        L = factor(x)
+        return L @ L.T
+
+    # Concatenated factors give a square root of the ensemble mean covariance.
+    blocks = [factor(x) for x in ensemble]
+    equivalent = tria(jnp.concatenate(blocks, axis=1) / jnp.sqrt(len(blocks)))
+    args = (random.key(1), ensemble, observation_fn)
+    expected = update(*args, equivalent, y, perturbed_obs=False)
+    for kind, callback in (("cholesky", factor), ("covariance", covariance)):
+        actual = update(
+            *args,
+            callback,
+            y,
+            perturbed_obs=False,
+            ensemble_subspace=ensemble_subspace,
+            observation_noise_type=kind,
+        )
+        chex.assert_trees_all_close(actual, expected, rtol=1e-10, atol=1e-10)
+
+
+def test_member_specific_perturbations():
+    ensemble, observation_fn, lower, y = _random_update_problem(3, 4, 6)
+    args = (random.key(1), ensemble, observation_fn)
+
+    def factor(x):
+        return lower * (1.0 + x[0] ** 2)
+
+    shared, score = update(*args, factor, y)
+    individual, individual_score = update(
+        *args, factor, y, member_specific_perturbations=True
+    )
+    chex.assert_trees_all_close(score, individual_score)
+    assert not jnp.allclose(shared, individual)
+    fixed = update(*args, lower, y)
+    constant = update(*args, lambda x: lower, y, member_specific_perturbations=True)
+    chex.assert_trees_all_close(constant, fixed, rtol=1e-10, atol=1e-10)
+
+
+def test_fixed_covariance_matches_default_factor():
+    ensemble, observation_fn, lower, y = _random_update_problem(3, 4, 6)
+    args = (random.key(1), ensemble, observation_fn)
+    expected = update(*args, lower, y, perturbed_obs=False)
+    actual = update(
+        *args,
+        lower @ lower.T,
+        y,
+        perturbed_obs=False,
+        observation_noise_type="covariance",
+    )
+    chex.assert_trees_all_close(actual, expected, rtol=1e-10, atol=1e-10)
+    with pytest.raises(ValueError, match="observation_noise_type"):
+        update(*args, lower, y, observation_noise_type="auto")
+
+
+def test_noise_callback_rejects_batched_factor():
+    ensemble, observation_fn, lower, y = _random_update_problem(3, 4, 6)
+    with pytest.raises(ValueError, match="scalar, vector or matrix"):
+        update(random.key(1), ensemble, observation_fn, lambda x: lower[None], y)
+
+
 def test_update_ensemble_subspace_rejects_invalid_arguments():
     """Localization hooks are rejected with ensemble_subspace; non-2D chol_R without."""
     ensemble, observation_fn, chol_R, y = _random_update_problem(6, 6, 4)
