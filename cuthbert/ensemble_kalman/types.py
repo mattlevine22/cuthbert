@@ -5,6 +5,7 @@ from typing import Protocol
 from cuthbertlib.ensemble_kalman.filtering import (
     DynamicsFn,
     ObservationFn,
+    ObservationNoiseFn,
 )
 from cuthbertlib.types import Array, ArrayTreeLike, KeyArray
 
@@ -40,19 +41,21 @@ class GetEnKFDynamics(Protocol):
 
 
 class GetEnKFObservations(Protocol):
-    """Protocol for getting observation function, observation noise generalised Cholesky factor chol_R, and observation vector y for an EnKF. i.e., for state space x_t, y_t = h(x_t, model_inputs) + R_t, where R_t ~ N(0, chol_R), return (h, chol_R, y)."""
+    """Supply the observation function, noise and observation to the EnKF."""
 
     def __call__(
         self, model_inputs: ArrayTreeLike
-    ) -> tuple[ObservationFn, Array, Array]:
-        """Get observation function, observation noise generalised Cholesky factor chol_R, and observation vector y from model inputs.
+    ) -> tuple[ObservationFn, Array | ObservationNoiseFn, Array]:
+        """Get observation parameters for the current step.
 
         Args:
             model_inputs: Model inputs.
 
         Returns:
-            Tuple with observation function, generalised Cholesky factor of the observation noise covariance, and observation vector.
-            observation noise covariance and y is the observation vector.
+            Tuple (h, noise, y). The second entry is an array or a function
+            returning an array, interpreted according to ``observation_noise_type``.
+            Both callbacks can capture time and controls from model_inputs,
+            e.g. ``lambda x: factor(x, model_inputs.u, model_inputs.time)``.
         """
         ...
 

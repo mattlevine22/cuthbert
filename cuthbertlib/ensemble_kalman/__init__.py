@@ -1,6 +1,7 @@
 from cuthbertlib.ensemble_kalman.filtering import (
     ConstructCholInnovationCovariance,
     CrossCovarianceModifier,
+    ObservationNoiseType,
     no_covariance_modifier,
     predict,
 )
